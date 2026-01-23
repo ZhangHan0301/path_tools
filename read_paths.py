@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -9,6 +10,145 @@ class PathData:
     start_paths: list
     paths: list
     path_list: list
+
+
+_BACKEND_FORCED = False
+
+
+def set_matplotlib_backend(backend):
+    global _BACKEND_FORCED
+    if backend:
+        import matplotlib
+
+        matplotlib.use(backend)
+        _BACKEND_FORCED = True
+
+
+def ensure_agg_backend_if_needed(show, save_fig):
+    if save_fig is not None and not show and not _BACKEND_FORCED:
+        import matplotlib
+
+        matplotlib.use("Agg")
+
+
+def has_display():
+    return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+
+
+def add_search_radius_marker(ax, center_x, center_y, radius):
+    from matplotlib.patches import Circle
+
+    circle = Circle(
+        (center_x, center_y),
+        radius,
+        fill=False,
+        edgecolor="#d62728",
+        linestyle="--",
+        linewidth=1.1,
+        alpha=0.8,
+    )
+    ax.add_patch(circle)
+
+
+def build_plot_from_args(args, data, show=False, save_fig=None, close_fig=True):
+    fig = None
+    ax = None
+
+    show_correspondences = args.show_correspondences or args.correspondences_only
+    if show_correspondences:
+        correspondences_file = args.correspondences_file
+        if correspondences_file is None:
+            correspondences_file = args.paths_dir / "correspondences.txt"
+        if args.correspondences_mode in ("count", "outline") and not correspondences_file.is_file():
+            raise SystemExit(
+                "correspondences.txt not found at {path}. "
+                "Run generate_paths.py --generate-correspondences "
+                "or pass --correspondences-file.".format(path=correspondences_file)
+            )
+        fig, ax = plot_correspondences(
+            correspondences_file,
+            voxel_size=args.voxel_size,
+            search_radius=args.search_radius,
+            offset_x=args.offset_x,
+            offset_y=args.offset_y,
+            voxel_num_x=args.voxel_num_x,
+            voxel_num_y=args.voxel_num_y,
+            sample_step=args.correspondences_sample_step,
+            show_zero=args.correspondences_show_zero,
+            mode=args.correspondences_mode,
+            save_fig=None,
+            title=None,
+            ax=None,
+            show=False,
+            close_fig=False,
+        )
+
+    if not args.correspondences_only:
+        fig, ax = plot_paths(
+            data,
+            color_by=args.color_by,
+            sample_step=args.sample_step,
+            show_start=args.show_start,
+            show_endpoints=args.show_endpoints,
+            save_fig=None,
+            title=None,
+            ax=ax,
+            show=False,
+            close_fig=False,
+        )
+
+    if ax is not None and args.mark_search_radius:
+        center_x, center_y = args.radius_center
+        add_search_radius_marker(ax, center_x, center_y, args.search_radius)
+
+    if ax is not None:
+        if show_correspondences and args.correspondences_only:
+            if args.correspondences_mode == "grid":
+                ax.set_title("Collision Grid (Lines Only)")
+            elif args.correspondences_mode == "outline":
+                ax.set_title("Collision Grid (Voxel Outlines)")
+            else:
+                ax.set_title("Correspondences (Path Count Per Voxel)")
+        elif show_correspondences:
+            if args.correspondences_mode == "grid":
+                ax.set_title("Local Planner Paths + Collision Grid")
+            elif args.correspondences_mode == "outline":
+                ax.set_title("Local Planner Paths + Collision Grid")
+            else:
+                ax.set_title("Local Planner Paths + Correspondences")
+        else:
+            ax.set_title("Local Planner Paths")
+
+    if fig is not None:
+        if save_fig is not None:
+            fig.savefig(save_fig, dpi=200, bbox_inches="tight")
+        if show:
+            import matplotlib.pyplot as plt
+
+            plt.show()
+        if close_fig:
+            import matplotlib.pyplot as plt
+
+            plt.close(fig)
+
+    return fig, ax
+
+
+def show_gui(fig, window_title="Local Planner Viewer"):
+    import tkinter as tk
+    from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
+
+    root = tk.Tk()
+    root.title(window_title)
+
+    canvas = FigureCanvasTkAgg(fig, master=root)
+    canvas.draw()
+    canvas.get_tk_widget().pack(fill="both", expand=True)
+
+    toolbar = NavigationToolbar2Tk(canvas, root)
+    toolbar.update()
+
+    root.mainloop()
 
 
 def read_ply_vertices(path, field_count):
@@ -81,14 +221,12 @@ def plot_paths(
     title=None,
     ax=None,
     show=True,
+    close_fig=True,
 ):
     if sample_step < 1:
         raise ValueError("sample_step must be >= 1")
 
-    if save_fig is not None and not show:
-        import matplotlib
-
-        matplotlib.use("Agg")
+    ensure_agg_backend_if_needed(show, save_fig)
 
     import matplotlib.pyplot as plt
 
@@ -158,7 +296,7 @@ def plot_paths(
     if show:
         plt.show()
 
-    if owns_fig:
+    if owns_fig and close_fig:
         plt.close(fig)
 
     return fig, ax
@@ -178,7 +316,7 @@ def iter_voxel_points(
         scale_y = x_val / offset_x + search_radius / offset_y * (offset_x - x_val) / offset_x
         for ind_y in range(voxel_num_y):
             y_val = scale_y * (offset_y - voxel_size * ind_y)
-            yield voxel_id, x_val, y_val
+            yield voxel_id, x_val, y_val, ind_x, ind_y, scale_y
             voxel_id += 1
 
 
@@ -210,16 +348,19 @@ def plot_correspondences(
     offset_y,
     voxel_num_x,
     voxel_num_y,
+    sample_step=1,
     show_zero=False,
+    mode="grid",
     save_fig=None,
     title=None,
     ax=None,
     show=True,
+    close_fig=True,
 ):
-    if save_fig is not None and not show:
-        import matplotlib
+    if sample_step < 1:
+        raise ValueError("sample_step must be >= 1")
 
-        matplotlib.use("Agg")
+    ensure_agg_backend_if_needed(show, save_fig)
 
     import matplotlib.pyplot as plt
 
@@ -237,29 +378,104 @@ def plot_correspondences(
     if title is not None:
         ax.set_title(title)
 
-    voxel_num = voxel_num_x * voxel_num_y
-    counts = read_correspondences(correspondences_file, voxel_num)
+    if mode not in ("grid", "count", "outline"):
+        raise ValueError("mode must be 'grid', 'count', or 'outline'")
 
-    xs = []
-    ys = []
-    vals = []
-    for voxel_id, x_val, y_val in iter_voxel_points(
-        voxel_size,
-        search_radius,
-        offset_x,
-        offset_y,
-        voxel_num_x,
-        voxel_num_y,
-    ):
-        count = counts[voxel_id]
-        if count == 0 and not show_zero:
-            continue
-        xs.append(x_val)
-        ys.append(y_val)
-        vals.append(count)
+    if mode == "count":
+        xs = []
+        ys = []
+        vals = []
+        voxel_num = voxel_num_x * voxel_num_y
+        counts = read_correspondences(correspondences_file, voxel_num)
 
-    scatter = ax.scatter(xs, ys, c=vals, s=8, cmap="viridis", alpha=0.7)
-    fig.colorbar(scatter, ax=ax, label="Path count")
+        for voxel_id, x_val, y_val, ind_x, ind_y, _scale_y in iter_voxel_points(
+            voxel_size,
+            search_radius,
+            offset_x,
+            offset_y,
+            voxel_num_x,
+            voxel_num_y,
+        ):
+            if sample_step > 1 and (ind_x % sample_step != 0 or ind_y % sample_step != 0):
+                continue
+            count = counts[voxel_id]
+            if count == 0 and not show_zero:
+                continue
+            xs.append(x_val)
+            ys.append(y_val)
+            vals.append(count)
+
+        scatter = ax.scatter(xs, ys, c=vals, s=8, cmap="viridis", alpha=0.7)
+        fig.colorbar(scatter, ax=ax, label="Path count")
+    elif mode == "outline":
+        from matplotlib.collections import LineCollection
+
+        voxel_num = voxel_num_x * voxel_num_y
+        counts = read_correspondences(correspondences_file, voxel_num)
+
+        half_w = voxel_size * 0.5
+        line_color = "#666666"
+        line_alpha = 0.45
+        line_width = 0.6
+        segments = []
+
+        for voxel_id, x_val, y_val, ind_x, ind_y, scale_y in iter_voxel_points(
+            voxel_size,
+            search_radius,
+            offset_x,
+            offset_y,
+            voxel_num_x,
+            voxel_num_y,
+        ):
+            if sample_step > 1 and (ind_x % sample_step != 0 or ind_y % sample_step != 0):
+                continue
+            count = counts[voxel_id]
+            if count == 0 and not show_zero:
+                continue
+
+            half_h = scale_y * voxel_size * 0.5
+            x0 = x_val - half_w
+            x1 = x_val + half_w
+            y0 = y_val - half_h
+            y1 = y_val + half_h
+
+            segments.append([(x0, y0), (x1, y0)])
+            segments.append([(x1, y0), (x1, y1)])
+            segments.append([(x1, y1), (x0, y1)])
+            segments.append([(x0, y1), (x0, y0)])
+
+        if segments:
+            collection = LineCollection(
+                segments,
+                colors=line_color,
+                linewidths=line_width,
+                alpha=line_alpha,
+            )
+            ax.add_collection(collection)
+            ax.autoscale()
+    else:
+        x_indices = range(0, voxel_num_x, sample_step)
+        y_indices = range(0, voxel_num_y, sample_step)
+        x_vals = []
+        scale_vals = []
+        for ind_x in x_indices:
+            x_val = offset_x - voxel_size * ind_x
+            scale_y = x_val / offset_x + search_radius / offset_y * (offset_x - x_val) / offset_x
+            x_vals.append(x_val)
+            scale_vals.append(scale_y)
+
+        line_color = "#666666"
+        line_alpha = 0.35
+        line_width = 0.6
+
+        for x_val, scale_y in zip(x_vals, scale_vals):
+            y_top = scale_y * offset_y
+            y_bottom = scale_y * (offset_y - voxel_size * (voxel_num_y - 1))
+            ax.plot([x_val, x_val], [y_top, y_bottom], color=line_color, alpha=line_alpha, linewidth=line_width)
+
+        for ind_y in y_indices:
+            y_vals = [scale_y * (offset_y - voxel_size * ind_y) for scale_y in scale_vals]
+            ax.plot(x_vals, y_vals, color=line_color, alpha=line_alpha, linewidth=line_width)
 
     if save_fig is not None:
         fig.savefig(save_fig, dpi=200, bbox_inches="tight")
@@ -267,7 +483,7 @@ def plot_correspondences(
     if show:
         plt.show()
 
-    if owns_fig:
+    if owns_fig and close_fig:
         plt.close(fig)
 
     return fig, ax
@@ -301,6 +517,27 @@ def main():
         "--correspondences-show-zero",
         action="store_true",
         help="Show voxels with zero path count.",
+    )
+    parser.add_argument(
+        "--correspondences-sample-step",
+        type=int,
+        default=3,
+        help="Plot every Nth voxel along each axis.",
+    )
+    parser.add_argument(
+        "--correspondences-mode",
+        choices=("grid", "count", "outline"),
+        default="outline",
+        help="Render correspondences as grid lines, per-voxel counts, or voxel outlines.",
+    )
+    parser.add_argument(
+        "--backend",
+        help="Matplotlib backend (e.g., TkAgg, Qt5Agg, Agg).",
+    )
+    parser.add_argument(
+        "--gui",
+        action="store_true",
+        help="Open a GUI window with the plot (TkAgg backend).",
     )
     parser.add_argument(
         "--no-show",
@@ -341,6 +578,19 @@ def main():
         help="Search radius used by correspondence generation.",
     )
     parser.add_argument(
+        "--mark-search-radius",
+        action="store_true",
+        help="Draw a circle representing search_radius.",
+    )
+    parser.add_argument(
+        "--radius-center",
+        type=float,
+        nargs=2,
+        metavar=("X", "Y"),
+        default=(0.0, 0.0),
+        help="Center point for the search_radius marker.",
+    )
+    parser.add_argument(
         "--voxel-size",
         type=float,
         default=0.02,
@@ -372,6 +622,14 @@ def main():
     )
     args = parser.parse_args()
 
+    if args.gui and args.backend and args.backend.lower() not in ("tkagg", "tk"):
+        raise SystemExit("GUI mode requires TkAgg backend. Use --backend TkAgg.")
+
+    if args.gui and not args.backend:
+        set_matplotlib_backend("TkAgg")
+    else:
+        set_matplotlib_backend(args.backend)
+
     data = load_paths(args.paths_dir)
     print(
         "Loaded start paths: {start_count}, path points: {path_points}, path list: {path_list}".format(
@@ -383,62 +641,30 @@ def main():
     if data.path_list:
         print("First path endpoint:", data.path_list[0])
 
+    if args.gui:
+        if not has_display():
+            save_fig = args.save_fig or args.paths_dir / "paths_plot.png"
+            print("No display detected; saving figure to {path}".format(path=save_fig))
+            build_plot_from_args(args, data, show=False, save_fig=save_fig, close_fig=True)
+            return
+
+        fig, _ax = build_plot_from_args(args, data, show=False, save_fig=args.save_fig, close_fig=False)
+        if fig is None:
+            raise SystemExit("No plot data to display.")
+        show_gui(fig)
+        return
+
     show = not args.no_show
     save_fig = args.save_fig
-    fig = None
-    ax = None
+    if show and not has_display():
+        if not args.backend:
+            set_matplotlib_backend("Agg")
+        if save_fig is None:
+            save_fig = args.paths_dir / "paths_plot.png"
+        print("No display detected; saving figure to {path}".format(path=save_fig))
+        show = False
 
-    show_correspondences = args.show_correspondences or args.correspondences_only
-    if show_correspondences:
-        correspondences_file = args.correspondences_file
-        if correspondences_file is None:
-            correspondences_file = args.paths_dir / "correspondences.txt"
-        fig, ax = plot_correspondences(
-            correspondences_file,
-            voxel_size=args.voxel_size,
-            search_radius=args.search_radius,
-            offset_x=args.offset_x,
-            offset_y=args.offset_y,
-            voxel_num_x=args.voxel_num_x,
-            voxel_num_y=args.voxel_num_y,
-            show_zero=args.correspondences_show_zero,
-            save_fig=None,
-            title=None,
-            ax=None,
-            show=False,
-        )
-
-    if not args.correspondences_only:
-        fig, ax = plot_paths(
-            data,
-            color_by=args.color_by,
-            sample_step=args.sample_step,
-            show_start=args.show_start,
-            show_endpoints=args.show_endpoints,
-            save_fig=None,
-            title=None,
-            ax=ax,
-            show=False,
-        )
-
-    if ax is not None:
-        if show_correspondences and args.correspondences_only:
-            ax.set_title("Correspondences (Path Count Per Voxel)")
-        elif show_correspondences:
-            ax.set_title("Local Planner Paths + Correspondences")
-        else:
-            ax.set_title("Local Planner Paths")
-
-    if fig is not None:
-        if save_fig is not None:
-            fig.savefig(save_fig, dpi=200, bbox_inches="tight")
-        if show:
-            import matplotlib.pyplot as plt
-
-            plt.show()
-        import matplotlib.pyplot as plt
-
-        plt.close(fig)
+    build_plot_from_args(args, data, show=show, save_fig=save_fig, close_fig=True)
 
 
 if __name__ == "__main__":

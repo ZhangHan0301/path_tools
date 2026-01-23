@@ -319,7 +319,7 @@ def generate_correspondences(
 
 
 def main():
-    default_output = Path(__file__).resolve().parents[1] / "path_tools/paths"
+    default_output = Path(__file__).resolve().parents[1] / "paths"
     parser = argparse.ArgumentParser(description="Generate local planner paths.")
     parser.add_argument(
         "--output-dir",
